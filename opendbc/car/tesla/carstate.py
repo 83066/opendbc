@@ -133,8 +133,17 @@ class CarState(CarStateBase, CarStateExt):
     if self.coexist:
       now = time.monotonic()
       veh = can_parsers.get(Bus.adas)
-      stalk_status = int(veh.vl["SCCM_rightStalk"]["SCCM_rightStalkStatus"]) if (veh is not None and veh.can_valid) else 0
-      stalk_down = stalk_status in (3, 4)  # DOWN_1 or DOWN_2
+      if veh is not None and veh.can_valid:
+        stalk_msg = veh.vl.get("SCCM_rightStalk")
+        stalk_status = int(stalk_msg["SCCM_rightStalkStatus"]) if stalk_msg is not None else 0
+        vcleft_msg = veh.vl.get("VCLEFT_switchStatus")
+        right_scroll_pressed = int(vcleft_msg["VCLEFT_swcRightPressed"]) if vcleft_msg is not None else 0
+      else:
+        stalk_status = 0
+        right_scroll_pressed = 0
+      # Support both stalked Teslas (SCCM_rightStalk DOWN_1/DOWN_2) and stalkless Teslas
+      # (2024+ Model 3 Highland / 2025+ Model Y Juniper right scroll wheel press: SWITCH_ON=2).
+      stalk_down = (stalk_status in (3, 4)) or (right_scroll_pressed == 2)
       stalk_down_rising = stalk_down and not self.stalk_down_prev
       self.stalk_down_prev = stalk_down
 
