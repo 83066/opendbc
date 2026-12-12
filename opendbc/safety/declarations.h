@@ -359,6 +359,14 @@ typedef struct {
   bool tesla_speed_button_last_tx_valid;
   uint32_t tesla_speed_button_last_tx_timestamp;
 
+  // Scheme A OP/EAP coexistence: all mutable state lives in SafetyState for safety_a/safety_b lockstep
+  bool tesla_stock_ap_active;
+  bool tesla_op_owned;
+  uint32_t tesla_last_op_tx_ts;
+  bool tesla_stock_acc_off;
+  bool tesla_op_long_standby;
+  uint32_t tesla_last_op_long_standby_ts;
+
   bool volkswagen_set_button_prev;
   bool volkswagen_resume_button_prev;
   bool volkswagen_brake_pedal_switch;
@@ -442,6 +450,7 @@ typedef struct {
   uint8_t tesla_mads_screen_button_fingers;  // touch points for a MADS button press, 0 = disabled
   bool tesla_has_vehicle_bus;
   bool tesla_auto_speed_limit;
+  bool tesla_eap_coexist;
 } SafetySetup;
 
 typedef struct {

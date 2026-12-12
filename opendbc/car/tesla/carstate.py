@@ -1,4 +1,5 @@
 import copy
+import time
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
@@ -6,9 +7,17 @@ from opendbc.car.interfaces import CarStateBase
 from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_DISENGAGE_THRESHOLD, STEER_THRESHOLD, TeslaFlags
 
 from opendbc.sunnypilot.car.tesla.carstate_ext import CarStateExt
+from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 
 ButtonType = structs.CarState.ButtonEvent.Type
 STEERING_KNUCKLE_ARM_LENGTH_M = 0.11
+
+# Scheme A OP/EAP coexistence timings
+CRUISE_ENGAGE_DEBOUNCE_S = 0.40  # Wait after single-pull TACC so a quick 2nd pull (~0.21-0.26s) goes straight to stock EAP
+DOUBLE_PULL_WINDOW_S = 0.60      # Max interval between two right-stalk down-pulls
+EAP_HANDOFF_COOLDOWN_S = 2.5     # Cooldown after OP->EAP release so stock apState recovers (~1s) and user can double-pull EAP
+EAP_EXIT_TACC_DEBOUNCE_S = 0.12  # Confirm EAP exited by steering override (not 1-frame glitch) before canceling lingering TACC
+EAP_EXIT_TACC_MAX_S = 1.0        # Safety cap on TACC cancel after steering out of stock EAP
 
 
 class CarState(CarStateBase, CarStateExt):
@@ -26,6 +35,24 @@ class CarState(CarStateBase, CarStateExt):
     self.hands_on_level = 0
     self.prev_acc_state = 0
     self.das_control = None
+    self.stock_steer_counter = 0
+    self.stock_eac_counter = 0
+
+    # Scheme A coexistence state (gated behind TeslaFlagsSP.EAP_COEXIST)
+    self.coexist = bool(CP_SP.flags & TeslaFlagsSP.EAP_COEXIST.value)
+    self.op_cruise_latched = False
+    self.cruise_debounce_start: float | None = None
+    self.stock_eap_latched = False
+    self.stock_eap_was_eap = False
+    self.eap_exit_tacc_start: float | None = None
+    self.eap_exit_cancel_tacc = False
+    self.stock_acc_off = False
+    self.stalk_down_prev = False
+    self.stalk_up_prev = False
+    self.stalk_up_mads_exit = False
+    self.last_stalk_down_ts = -10.0
+    self.eap_handoff_until = -10.0
+    self.eap_handoff_disengaging = False
 
   def update_summon_state(self, summon_state: str, cruise_enabled: bool):
     summon_now = summon_state in ("ACTIVE", "COMPLETE", "SELFPARK_STARTED")
@@ -92,8 +119,101 @@ class CarState(CarStateBase, CarStateExt):
     self.cruise_override = cruise_state in ("OVERRIDE")
     self.update_summon_state(summon_state, cruise_enabled)
 
-    # Match panda safety cruise engaged logic
-    ret.cruiseState.enabled = cruise_enabled and not self.summon
+    # Stock EAP / LKAS / Summon detection (read before computing cruiseState.enabled for Scheme A)
+    lkas_type = int(cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"])
+    das_ap_state = self.can_define.dv["DAS_status"]["DAS_autopilotState"].get(int(cp_ap_party.vl["DAS_status"]["DAS_autopilotState"]), None)
+    stock_ap_active = das_ap_state in ("ACTIVE_NOMINAL", "ACTIVE_RESTRICTED", "ACTIVE_NAV", "ACTIVE_FSD", "ABORTING")
+    ret.stockLkas = (lkas_type != 0 or stock_ap_active) if self.coexist else (lkas_type == 2)
+
+    # Latest stock counters and ACC state on bus 2 for zero-jump handoff & standstill standby in CarController
+    self.stock_steer_counter = int(cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlCounter"])
+    self.stock_eac_counter = int(cp_ap_party.vl["APS_eacMonitor"]["APS_eacMonitorCounter"])
+    self.stock_acc_off = int(cp_ap_party.vl["DAS_control"]["DAS_accState"]) == 0
+
+    if self.coexist:
+      now = time.monotonic()
+      veh = can_parsers.get(Bus.adas)
+      stalk_status = int(veh.vl["SCCM_rightStalk"]["SCCM_rightStalkStatus"]) if (veh is not None and veh.can_valid) else 0
+      stalk_down = stalk_status in (3, 4)  # DOWN_1 or DOWN_2
+      stalk_down_rising = stalk_down and not self.stalk_down_prev
+      self.stalk_down_prev = stalk_down
+
+      stock_active = self.summon or ret.stockLkas
+      eac_status_raw = int(epas_status["EPAS3S_eacStatus"])
+      op_steering_active = (eac_status_raw in (2, 4, 5)) and not stock_active
+
+      if stalk_down_rising:
+        is_double_pull = (now - self.last_stalk_down_ts) <= DOUBLE_PULL_WINDOW_S
+        self.last_stalk_down_ts = now
+
+        if is_double_pull and (self.op_cruise_latched or op_steering_active):
+          self.eap_handoff_until = now + EAP_HANDOFF_COOLDOWN_S
+          self.eap_handoff_disengaging = True
+          self.cruise_debounce_start = None
+        elif is_double_pull and self.cruise_debounce_start is not None:
+          self.cruise_debounce_start = now
+        elif self.stock_eap_latched and not stock_active and cruise_enabled:
+          self.stock_eap_latched = False
+          self.cruise_debounce_start = now
+
+      if self.eap_handoff_disengaging:
+        if (not cruise_enabled and not op_steering_active) or (now >= self.eap_handoff_until - (EAP_HANDOFF_COOLDOWN_S - 0.5)):
+          self.eap_handoff_disengaging = False
+          self.op_cruise_latched = False
+
+      if stock_active:
+        self.stock_eap_latched = True
+        self.stock_eap_was_eap = ret.stockLkas and not self.summon
+        self.eap_exit_tacc_start = None
+        self.eap_exit_cancel_tacc = False
+        self.op_cruise_latched = False
+        self.cruise_debounce_start = None
+        self.eap_handoff_disengaging = False
+        ret.cruiseState.enabled = False
+      elif self.eap_handoff_disengaging:
+        self.eap_exit_cancel_tacc = False
+        ret.cruiseState.enabled = cruise_enabled
+      elif not cruise_enabled:
+        self.stock_eap_latched = False
+        self.stock_eap_was_eap = False
+        self.eap_exit_tacc_start = None
+        self.eap_exit_cancel_tacc = False
+        self.op_cruise_latched = False
+        self.cruise_debounce_start = None
+        ret.cruiseState.enabled = False
+      elif now < self.eap_handoff_until:
+        self.eap_exit_cancel_tacc = False
+        ret.cruiseState.enabled = False
+      elif self.stock_eap_latched:
+        if self.stock_eap_was_eap:
+          if self.eap_exit_tacc_start is None:
+            self.eap_exit_tacc_start = now
+          elapsed = now - self.eap_exit_tacc_start
+          self.eap_exit_cancel_tacc = (EAP_EXIT_TACC_DEBOUNCE_S <= elapsed <= EAP_EXIT_TACC_MAX_S)
+        else:
+          self.eap_exit_cancel_tacc = False
+        ret.cruiseState.enabled = False
+      elif self.op_cruise_latched:
+        self.eap_exit_cancel_tacc = False
+        ret.cruiseState.enabled = True
+      else:
+        self.eap_exit_cancel_tacc = False
+        if self.stock_acc_off and das_ap_state != "AVAILABLE":
+          self.op_cruise_latched = True
+          self.cruise_debounce_start = None
+          ret.cruiseState.enabled = True
+        else:
+          if self.cruise_debounce_start is None:
+            self.cruise_debounce_start = now
+          if (now - self.cruise_debounce_start) >= CRUISE_ENGAGE_DEBOUNCE_S:
+            self.op_cruise_latched = True
+            self.cruise_debounce_start = None
+            ret.cruiseState.enabled = True
+          else:
+            ret.cruiseState.enabled = False
+    else:
+      # Match panda safety cruise engaged logic
+      ret.cruiseState.enabled = cruise_enabled and not self.summon
     if speed_units == "KPH":
       ret.cruiseState.speedCluster = cp_party.vl["DI_state"]["DI_digitalSpeed"] * CV.KPH_TO_MS
     elif speed_units == "MPH":
@@ -101,7 +221,7 @@ class CarState(CarStateBase, CarStateExt):
     # compensate cruising speed to avoid tesla speedometer showing above the max set speed
     ret.cruiseState.speed = max(ret.cruiseState.speedCluster / ui_speed_scale, 1e-3)
 
-    ret.cruiseState.available = cruise_state == "STANDBY" or ret.cruiseState.enabled
+    ret.cruiseState.available = cruise_state == "STANDBY" or ret.cruiseState.enabled or (self.coexist and self.cruise_debounce_start is not None)
     ret.cruiseState.standstill = False  # This needs to be false, since we can resume from stop without sending anything special
     ret.standstill = cp_party.vl["ESP_B"]["ESP_vehicleStandstillSts"] == 1
     ret.accFaulted = cruise_state == "FAULT"
@@ -136,12 +256,11 @@ class CarState(CarStateBase, CarStateExt):
     # AEB
     ret.stockAeb = cp_ap_party.vl["DAS_control"]["DAS_aebEvent"] == 1
 
-    # LKAS
-    ret.stockLkas = cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"] == 2  # LANE_KEEP_ASSIST
-
-    # Stock Autosteer should be disengaged (includes FSD)
+    # Stock Autosteer should be disengaged (includes FSD) unless coexist mode is enabled
     # TODO: find for TESLA_MODEL_X and HW2.5 vehicles
-    if not (self.CP.flags & TeslaFlags.MISSING_DAS_SETTINGS):
+    if self.coexist:
+      ret.invalidLkasSetting = ret.stockLkas or self.eap_handoff_disengaging
+    elif not (self.CP.flags & TeslaFlags.MISSING_DAS_SETTINGS):
       ret.invalidLkasSetting = cp_ap_party.vl["DAS_status"]["DAS_autopilotState"] not in (0, 1, 2) # DISABLED, UNAVAILABLE, AVAILABLE
 
     # Buttons # ToDo: add Gap adjust button
@@ -150,6 +269,20 @@ class CarState(CarStateBase, CarStateExt):
     self.das_control = copy.copy(cp_ap_party.vl["DAS_control"])
 
     CarStateExt.update_ext(self, ret, ret_sp, can_parsers)
+
+    # Pushing right stalk UP exits MADS lateral immediately in coexist mode without accidentally toggling MADS ON
+    if self.coexist:
+      _stalk_up = stalk_status in (1, 2)
+      _stalk_up_events = []
+      if _stalk_up and not self.stalk_up_prev and op_steering_active and not stock_active:
+        self.stalk_up_mads_exit = True
+        _stalk_up_events.append(structs.CarState.ButtonEvent(pressed=True, type=ButtonType.lkas))
+      elif not _stalk_up and self.stalk_up_mads_exit:
+        self.stalk_up_mads_exit = False
+        _stalk_up_events.append(structs.CarState.ButtonEvent(pressed=False, type=ButtonType.lkas))
+      self.stalk_up_prev = _stalk_up
+      if _stalk_up_events:
+        ret.buttonEvents = [*ret.buttonEvents, *_stalk_up_events]
 
     return ret, ret_sp
 
