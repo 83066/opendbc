@@ -364,6 +364,8 @@ class CarController(CarControllerBase):
     lat_active = self.lat_active
 
     stock_in_control = CS.autopark or CS.out.stockLkas
+    if not stock_in_control:
+      can_sends.extend(self.speed_limit_controller.update(CC, CS, now_nanos))
     op_want_control = (CC.latActive or (op_longitudinal and CC.longActive) or CC.enabled) and not stock_in_control
 
     if op_want_control:
