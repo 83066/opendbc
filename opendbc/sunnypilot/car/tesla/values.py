@@ -35,6 +35,7 @@ class TeslaFlagsSP(IntFlag):
   AUTO_SPEED_LIMIT = 131072  # Config: synchronize Tesla set speed to SP's resolved speed limit
   CH_TURN_SIGNAL = 1048576  # Config: bus 1 CH 0x24A intent may pulse the 0x249 stalk (TeslaChCan + TeslaChTurnSignal)
   STOCK_PARKING_ACTIVE = 2097152  # Runtime: Tesla Autopark/Summon owns all actuation; sunnypilot yields
+  EAP_COEXIST = 4194304  # Config: Scheme A atomic bus ownership for OP + stock EAP/Autopark/Summon coexistence
 
 
 class MadsScreenButtonType:
@@ -54,3 +55,4 @@ class TeslaSafetyFlagsSP:
   SPEED_BUTTON_VALIDATION = 512  # Retired compatibility bit; ignored by safety.
   AUTO_SPEED_LIMIT = 1024
   CH_TURN_SIGNAL = 4096  # 0x249 clone allowed without HAS_VEHICLE_BUS (CH gateway on bus 1)
+  EAP_COEXIST = 8192  # Scheme A atomic bus ownership for OP + stock EAP/Autopark/Summon coexistence

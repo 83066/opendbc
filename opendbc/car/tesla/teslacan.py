@@ -16,7 +16,7 @@ class TeslaCAN:
     self.packer = packer
     self.jerk = 0.0
 
-  def create_steering_control(self, angle, enabled):
+  def create_steering_control(self, angle, enabled, counter: int | None = None):
     # On FSD 14+, ANGLE_CONTROL behavior changed to allow user winddown while actuating.
     # with openpilot, after overriding w/ ANGLE_CONTROL the wheel snaps back to the original angle abruptly
     # so we now use LANE_KEEP_ASSIST to match stock FSD.
@@ -26,6 +26,8 @@ class TeslaCAN:
       "DAS_steeringHapticRequest": 0,
       "DAS_steeringControlType": get_steer_ctrl_type(self.CP.flags, 1 if enabled else 0),
     }
+    if counter is not None:
+      values["DAS_steeringControlCounter"] = counter
 
     return self.packer.make_can_msg("DAS_steeringControl", CANBUS.party, values)
 
@@ -68,10 +70,12 @@ class TeslaCAN:
     }
     return self.packer.make_can_msg("DAS_control", CANBUS.party, values)
 
-  def create_steering_allowed(self):
+  def create_steering_allowed(self, counter: int | None = None):
     values = {
       "APS_eacAllow": 1,
     }
+    if counter is not None:
+      values["APS_eacMonitorCounter"] = counter
 
     return self.packer.make_can_msg("APS_eacMonitor", CANBUS.party, values)
 
